@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.venv/
+
+# YOLO model weights (auto-downloaded)
+*.pt
+
+# Test data & output clips
+test_input/
+test_clips/
+clips/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+test_output_concat/
+test_output_ssd/
+processed_gate/
+processed_gate2/
+*.mkv

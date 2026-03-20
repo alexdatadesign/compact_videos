@@ -146,6 +146,22 @@ def parse_args():
         help="Cosine similarity threshold for matching",
     )
 
+    # External Motion Logs Integration
+    parser.add_argument(
+        "--motion-logs",
+        help="Path to directory containing ONVIF log files (*.jsonl)",
+    )
+    parser.add_argument(
+        "--inferred-cameras",
+        help="Comma-separated list of camera aliases that require 'inferred_stopped' events (e.g. Hill,Kroof)",
+    )
+    parser.add_argument(
+        "--motion-log-timeout",
+        type=float,
+        default=10.0,
+        help="Global timeout for closing an event if neither 'false' nor 'inferred_stopped' is found",
+    )
+
     return parser.parse_args()
 
 
@@ -482,7 +498,7 @@ def parse_video_metadata(filename):
     """
     Extracts camera name and base timestamp from filename.
     Expected format: CamName-YYYY-MM-DD_HH-MM.mkv
-    Returns (cam_name, base_ts_utc)
+    Returns (cam_name, base_ts_local) where local has TZ if possible.
     """
     basename = os.path.basename(filename)
     # Regex to match CamName-YYYY-MM-DD_HH-MM
@@ -491,17 +507,115 @@ def parse_video_metadata(filename):
         cam_name = match.group(1)
         ts_str = match.group(2)
         try:
-            # Parse as local time
+            # Parse as local time. We DON'T convert to UTC yet as log comparison should be timezone-consistent.
             base_ts = datetime.strptime(ts_str, "%Y-%m-%d_%H-%M")
-            # Convert to local timezone then to UTC
-            base_ts_utc = base_ts.astimezone(timezone.utc)
-            return cam_name, base_ts_utc
+            # Assume computer's local timezone
+            base_ts = base_ts.astimezone()
+            return cam_name, base_ts
         except ValueError:
             pass
 
     # Fallback: use directory name as cam name if possible
     parent_dir = os.path.basename(os.path.dirname(filename))
     return parent_dir if parent_dir else "unknown", None
+
+
+def load_motion_intervals(
+    log_dir, cam_name, base_ts, duration_sec, inferred_cam_list=None, gap_tolerance_sec=10.0
+):
+    """
+    Find relevant .jsonl files and extract [start_offset, end_offset] intervals.
+    Includes a gap_tolerance to merge segments that are very close (reduces seeking).
+    """
+    if not base_ts:
+        return None
+
+    import json
+    from datetime import timedelta
+
+    video_end_ts = base_ts + timedelta(seconds=duration_sec)
+    inferred_set = set(inferred_cam_list or [])
+
+    # Find relevant log files.
+    relevant_logs = []
+    if os.path.isdir(log_dir):
+        for f in os.listdir(log_dir):
+            if f.startswith(f"{cam_name}-") and f.endswith(".jsonl"):
+                relevant_logs.append(os.path.join(log_dir, f))
+
+    if not relevant_logs:
+        return None
+
+    intervals = []
+    active_motion = {}
+
+    for log_path in sorted(relevant_logs):
+        try:
+            with open(log_path, "r") as f:
+                for line in f:
+                    try:
+                        data = json.loads(line)
+                    except:
+                        continue
+                    if data.get("event") != "motion_detected":
+                        continue
+                    ts_str = data.get("ts")
+                    if not ts_str:
+                        continue
+                    try:
+                        ts = datetime.fromisoformat(ts_str)
+                    except:
+                        continue
+                    if ts < (base_ts - timedelta(minutes=5)) or ts > (
+                        video_end_ts + timedelta(minutes=5)
+                    ):
+                        continue
+
+                    source = (
+                        data.get("src_Rule") or data.get("src_Source") or "unknown_src"
+                    )
+                    key = (data.get("topic"), source)
+
+                    state_str = str(
+                        data.get("data_State") or data.get("data_IsMotion") or ""
+                    ).lower()
+                    if state_str == "true":
+                        if key not in active_motion:
+                            active_motion[key] = ts
+                    elif state_str == "false":
+                        if data.get("inferred_stopped", False) and (
+                            cam_name not in inferred_set
+                        ):
+                            continue
+                        if key in active_motion:
+                            start_ts = active_motion.pop(key)
+                            si = max(0, (start_ts - base_ts).total_seconds())
+                            ei = min(duration_sec, (ts - base_ts).total_seconds())
+                            if ei > si:
+                                intervals.append((si, ei))
+        except Exception as e:
+            log.warning(f"Error reading log {log_path}: {e}")
+
+    for key, start_ts in active_motion.items():
+        si = max(0, (start_ts - base_ts).total_seconds())
+        if si < duration_sec:
+            intervals.append((si, duration_sec))
+
+    if not intervals:
+        return []
+
+    intervals.sort()
+    merged = []
+    if intervals:
+        cur_s, cur_e = intervals[0]
+        for s, e in intervals[1:]:
+            if s <= cur_e + gap_tolerance_sec:
+                cur_e = max(cur_e, e)
+            else:
+                merged.append((cur_s, cur_e))
+                cur_s, cur_e = s, e
+        merged.append((cur_s, cur_e))
+    return merged
 
 
 def process_video(
@@ -565,6 +679,7 @@ def process_video(
     current_max_count = 0
     current_best_frame_idx = None
     current_best_boxes = []
+    current_best_frame_crops = []
 
     frames_processed = 0
 
@@ -583,7 +698,7 @@ def process_video(
 
     def process_batch():
         nonlocal prev_gray, current_start, last_detected, current_event_classes, current_max_conf, current_max_area, current_max_count
-        nonlocal current_best_frame_idx, current_best_boxes, frames_processed, last_logged_percent
+        nonlocal current_best_frame_idx, current_best_boxes, current_best_frame_crops, frames_processed, last_logged_percent
 
         if not batch_tensors:
             return
@@ -637,6 +752,15 @@ def process_video(
                     current_max_count = res["count"]
                     current_best_frame_idx = idx
                     current_best_boxes = res["valid_boxes"]
+                    # Store crops for ReID to avoid re-decoding later
+                    current_best_frame_crops = []
+                    for b in res["valid_boxes"]:
+                        x1, y1, x2, y2 = b["box"]
+                        crop_t = t_batch[i, :, y1:y2, x1:x2]
+                        # Cache as uint8 in main memory
+                        crop_u8 = (crop_t * 255.0).clamp(0, 255).to(torch.uint8).cpu()
+                        current_best_frame_crops.append(crop_u8)
+
                 current_max_area = max(current_max_area, res["max_area"])
                 if current_start is None:
                     current_start = max(0, idx - buffer_frames)
@@ -654,7 +778,8 @@ def process_video(
                             current_max_area,
                             current_max_count,
                             current_best_frame_idx,
-                            current_best_boxes,
+                            current_best_boxes.copy(),
+                            current_best_frame_crops,
                         )
                     )
                     classes_str = ", ".join(current_event_classes)
@@ -669,6 +794,7 @@ def process_video(
                     current_max_count = 0
                     current_best_frame_idx = None
                     current_best_boxes = []
+                    current_best_frame_crops = []
 
         # Log progress percentage
         last_idx = batch_indices[-1] if batch_indices else 0
@@ -681,6 +807,29 @@ def process_video(
         batch_tensors.clear()
         batch_indices.clear()
 
+    # Determine frame indices to process
+    active_intervals = None
+    if args.motion_logs:
+        cam_name, base_ts = parse_video_metadata(input_file)
+        if base_ts:
+            duration_sec = total_frames / fps
+            inferred_list = (
+                args.inferred_cameras.split(",") if args.inferred_cameras else []
+            )
+            raw_intervals = load_motion_intervals(
+                args.motion_logs, cam_name, base_ts, duration_sec, inferred_list
+            )
+            if raw_intervals is not None:
+                log.info(
+                    f"External motion logs found {len(raw_intervals)} intervals for {cam_name}"
+                )
+                # Map to frame indices + add local buffers
+                active_intervals = []
+                for s_off, e_off in raw_intervals:
+                    start_f = max(0, int((s_off - args.buffer_sec) * fps))
+                    end_f = min(total_frames, int((e_off + args.post_roll_sec) * fps))
+                    active_intervals.append((start_f, end_f))
+
     # Pre-calculate shape targets
     probe_frame = decoder[0].data if total_frames > 0 else None
     if probe_frame is not None:
@@ -690,7 +839,36 @@ def process_video(
     else:
         new_h, new_w = args.downscale, args.downscale
 
-    for idx in range(0, total_frames, args.frame_skip):
+    def frame_generator():
+        if active_intervals:
+            for start_f, end_f in active_intervals:
+                for f_idx in range(start_f, end_f, args.frame_skip):
+                    yield f_idx
+        else:
+            for f_idx in range(0, total_frames, args.frame_skip):
+                yield f_idx
+
+    raw_total_to_decode = len(list(frame_generator()))
+    log.info(f"Filtered scan: Analyzing {raw_total_to_decode} frames (Skipping {total_frames - raw_total_to_decode} frames)")
+    
+    last_loop_idx = -9999
+    for idx in frame_generator():
+        if idx > last_loop_idx + args.frame_skip:
+            # Segment jump! Flush batch and reset motion history
+            process_batch()
+            if current_start is not None and last_detected is not None:
+                event_end = min(total_frames, last_detected + post_roll_frames)
+                candidate_events.append((current_start, event_end, current_event_classes.copy(),
+                                       current_max_conf, current_max_area, current_max_count,
+                                       current_best_frame_idx, current_best_boxes.copy(),
+                                       current_best_frame_crops))
+                current_start, last_detected = None, None
+                current_event_classes.clear()
+                current_max_conf, current_max_area, current_max_count = 0.0, 0.0, 0
+                current_best_frame_idx, current_best_boxes, current_best_frame_crops = None, [], []
+            prev_gray = None
+
+        last_loop_idx = idx
         try:
             tensor = decoder[idx].data
         except:
@@ -721,7 +899,8 @@ def process_video(
                 current_max_area,
                 current_max_count,
                 current_best_frame_idx,
-                current_best_boxes,
+                current_best_boxes.copy(),
+                current_best_frame_crops,
             )
         )
         classes_str = ", ".join(current_event_classes)
@@ -734,7 +913,7 @@ def process_video(
     # Merge overlapping
     merged_events = []
     if candidate_events:
-        candidate_events.sort()
+        candidate_events.sort(key=lambda x: x[0])
         (
             curr_start,
             curr_end,
@@ -744,6 +923,7 @@ def process_video(
             curr_max_count,
             curr_best_idx,
             curr_best_boxes,
+            curr_best_crops,
         ) = candidate_events[0]
         for (
             start,
@@ -754,19 +934,20 @@ def process_video(
             m_count,
             b_idx,
             b_boxes,
+            b_crops,
         ) in candidate_events[1:]:
             if start <= curr_end:
                 curr_end = max(curr_end, end)
                 curr_classes.update(classes)
-                # Take boxes from the frame with higher count/confidence across the merged window
                 if (m_count > curr_max_count) or (
                     m_count == curr_max_count and m_conf > curr_max_conf
                 ):
-                    curr_max_conf, curr_max_count, curr_best_idx, curr_best_boxes = (
+                    curr_max_conf, curr_max_count, curr_best_idx, curr_best_boxes, curr_best_crops = (
                         m_conf,
                         m_count,
                         b_idx,
                         b_boxes,
+                        b_crops,
                     )
                 curr_max_area = max(curr_max_area, m_area)
             else:
@@ -780,6 +961,7 @@ def process_video(
                         curr_max_count,
                         curr_best_idx,
                         curr_best_boxes,
+                        curr_best_crops,
                     )
                 )
                 (
@@ -791,7 +973,8 @@ def process_video(
                     curr_max_count,
                     curr_best_idx,
                     curr_best_boxes,
-                ) = (start, end, classes, m_conf, m_area, m_count, b_idx, b_boxes)
+                    curr_best_crops,
+                ) = (start, end, classes, m_conf, m_area, m_count, b_idx, b_boxes, b_crops)
         merged_events.append(
             (
                 curr_start,
@@ -802,6 +985,7 @@ def process_video(
                 curr_max_count,
                 curr_best_idx,
                 curr_best_boxes,
+                curr_best_crops,
             )
         )
 
@@ -831,15 +1015,13 @@ def process_video(
     if args.reid and db and reid_mgr:
         cam_name, base_ts = parse_video_metadata(input_file)
         for ev in merged_events:
-            best_idx, boxes = ev[6], ev[7]
-            if best_idx is not None and boxes:
+            best_idx, boxes, best_crops = ev[6], ev[7], ev[8]
+            if best_idx is not None and boxes and best_crops:
                 try:
-                    frame_data = decoder[best_idx].data
                     event_obj_ids = []
                     event_is_new = []
-                    for b_info in boxes:
-                        box = b_info["box"]
-                        crop = frame_data[:, box[1] : box[3], box[0] : box[2]]
+                    for i, b_info in enumerate(boxes):
+                        crop = best_crops[i]
                         embedding = reid_mgr.get_embedding(crop)
                         ts = (
                             (base_ts + timedelta(seconds=best_idx / fps))
@@ -877,7 +1059,7 @@ def process_video(
     out_path = os.path.join(output_dir, out_name)
 
     extract_with_ffmpeg(
-        [(s, e) for s, e, c, mcf, ma, mct, bidx, bboxes in merged_events],
+        [(s, e) for s, e, c, mcf, ma, mct, bidx, bboxes, bcrops in merged_events],
         input_file,
         out_path,
         fps,
@@ -917,6 +1099,7 @@ def process_video(
                     ev_count,
                     bidx,
                     bboxes,
+                    bcrops,
                 ) in enumerate(merged_events):
                     dur_sec = (ev_end - ev_start) / fps
                     if base_ts:
@@ -961,6 +1144,7 @@ def process_video(
                     ev_count,
                     bidx,
                     bboxes,
+                    bcrops,
                 ) in enumerate(merged_events):
                     dur_sec = (ev_end - ev_start) / fps
                     if base_ts:
@@ -1015,7 +1199,7 @@ def process_video(
     # Stats
     total_time = time.time() - proc_start_time
     total_frames_extracted = sum(
-        [end - start for start, end, c, mcf, ma, mct, bidx, bboxes in merged_events]
+        [end - start for start, end, c, mcf, ma, mct, bidx, bboxes, bcrops in merged_events]
     )
     effective_fps = total_frames / total_time if total_time > 0 else 0
     input_size = stats["input_size"]

@@ -526,7 +526,13 @@ def parse_video_metadata(filename):
 
 
 def load_motion_intervals(
-    log_dir, cam_name, base_ts, duration_sec, inferred_cam_list=None, gap_tolerance_sec=10.0
+    log_dir,
+    cam_name,
+    base_ts,
+    duration_sec,
+    inferred_cam_list=None,
+    gap_tolerance_sec=10.0,
+    timeout_sec=10.0,
 ):
     """
     Find relevant .jsonl files and extract [start_offset, end_offset] intervals.
@@ -568,9 +574,14 @@ def load_motion_intervals(
                     if not ts_str:
                         continue
                     try:
-                        ts = datetime.fromisoformat(ts_str)
+                        # Use a more robust parsing for UTC and local mixed
+                        if ts_str.endswith("Z"):
+                            ts = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+                        else:
+                            ts = datetime.fromisoformat(ts_str)
                     except:
                         continue
+
                     if ts < (base_ts - timedelta(minutes=5)) or ts > (
                         video_end_ts + timedelta(minutes=5)
                     ):
@@ -588,11 +599,24 @@ def load_motion_intervals(
                         if field in data:
                             state_val = data[field]
                             break
-                    
+
                     state_str = str(state_val).lower() if state_val is not None else ""
-                    
+
                     if state_str == "true":
-                        if key not in active_motion:
+                        if key in active_motion:
+                            # If we see another 'true' while already active, check if it's a re-pulse
+                            prev_ts = active_motion[key]
+                            if (ts - prev_ts).total_seconds() > timeout_sec:
+                                # Previous one timed out. Close it and start new.
+                                si = max(0, (prev_ts - base_ts).total_seconds())
+                                ei = min(duration_sec, (prev_ts - base_ts).total_seconds() + timeout_sec)
+                                if ei > si:
+                                    intervals.append((si, ei))
+                                active_motion[key] = ts
+                            else:
+                                # Within heartbeat range, just keep it alive
+                                pass
+                        else:
                             active_motion[key] = ts
                     elif state_str == "false":
                         if data.get("inferred_stopped", False) and (
@@ -605,13 +629,18 @@ def load_motion_intervals(
                             ei = min(duration_sec, (ts - base_ts).total_seconds())
                             if ei > si:
                                 intervals.append((si, ei))
+
         except Exception as e:
             log.warning(f"Error reading log {log_path}: {e}")
 
+    # Close any still-active motions using the timeout or the end of the video
     for key, start_ts in active_motion.items():
         si = max(0, (start_ts - base_ts).total_seconds())
-        if si < duration_sec:
-            intervals.append((si, duration_sec))
+        # For pulsed events, we only use the timeout. For state events, we could go to end.
+        # But to be safe and AI-driven, we just create a small trigger window.
+        ei = min(duration_sec, (start_ts - base_ts).total_seconds() + timeout_sec)
+        if ei > si:
+            intervals.append((si, ei))
 
     if not intervals:
         return []
@@ -829,7 +858,12 @@ def process_video(
                 args.inferred_cameras.split(",") if args.inferred_cameras else []
             )
             raw_intervals = load_motion_intervals(
-                args.motion_logs, cam_name, base_ts, duration_sec, inferred_list
+                args.motion_logs,
+                cam_name,
+                base_ts,
+                duration_sec,
+                inferred_list,
+                timeout_sec=args.motion_log_timeout,
             )
             if raw_intervals is not None:
                 log.info(

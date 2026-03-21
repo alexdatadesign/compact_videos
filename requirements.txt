@@ -1,6 +1,5 @@
-torch==2.6.0+cu124
-torchvision==0.21.0+cu124
-torchcodec==0.2.1+cu124
-ultralytics==8.4.14
-numpy==2.3.5
-opencv-python-headless==4.13.0
+# ONVIF Logging & Analysis Requirements (Lightweight)
+onvif-zeep>=0.2.12
+paho-mqtt>=2.1.0
+python-dotenv>=1.0.0
+zeep>=4.2.1

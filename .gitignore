@@ -26,3 +26,9 @@ test_output_ssd/
 processed_gate/
 processed_gate2/
 *.mkv
+.env
+logs/
+*.db
+*.csv
+*.jsonl
+test_logs/

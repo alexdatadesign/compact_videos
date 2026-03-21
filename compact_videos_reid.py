@@ -161,6 +161,11 @@ def parse_args():
         default=10.0,
         help="Global timeout for closing an event if neither 'false' nor 'inferred_stopped' is found",
     )
+    parser.add_argument(
+        "--continue-until-silence",
+        action="store_true",
+        help="Once an event is triggered by a log, follow it with YOLO until it's gone, even after the log interval ends",
+    )
 
     return parser.parse_args()
 
@@ -859,9 +864,39 @@ def process_video(
     log.info(f"Filtered scan: Analyzing {raw_total_to_decode} frames (Skipping {total_frames - raw_total_to_decode} frames)")
     
     last_loop_idx = -9999
-    for idx in frame_generator():
-        if idx > last_loop_idx + args.frame_skip:
-            # Segment jump! Flush batch and reset motion history
+    gen_obj = frame_generator()
+    idx = next(gen_obj, None)
+
+    while idx is not None or (current_start is not None and last_detected is not None):
+        # 1. Determine work_idx (the frame to process)
+        if idx is not None:
+            if last_loop_idx == -9999 or idx <= last_loop_idx + args.frame_skip:
+                work_idx = idx
+                idx = next(gen_obj, None)
+            elif args.continue_until_silence and current_start is not None and last_detected is not None and (last_loop_idx - last_detected) <= post_roll_frames:
+                # Gap in logs encountered, but we are in an event. Keep following it with YOLO!
+                work_idx = last_loop_idx + args.frame_skip
+            else:
+                # Log-driven jump!
+                work_idx = idx
+                idx = next(gen_obj, None)
+        else:
+            # Logs ended, but we check if we should continue for the "tail" of an active event
+            if args.continue_until_silence and current_start is not None and last_detected is not None and (last_loop_idx - last_detected) <= post_roll_frames:
+                work_idx = last_loop_idx + args.frame_skip
+            else:
+                work_idx = None
+
+        if work_idx is None or work_idx >= total_frames:
+            break
+
+        # If we "filled the gap" manually, advance the real generator to avoid double-processing
+        while idx is not None and idx <= work_idx:
+            idx = next(gen_obj, None)
+
+        # 2. Segment Jump Handling
+        if work_idx > last_loop_idx + args.frame_skip:
+            # Flush batch and close event if jumping across non-continuous segments
             process_batch()
             if current_start is not None and last_detected is not None:
                 event_end = min(total_frames, last_detected + post_roll_frames)
@@ -875,9 +910,9 @@ def process_video(
                 current_best_frame_idx, current_best_boxes, current_best_frame_crops = None, [], []
             prev_gray = None
 
-        last_loop_idx = idx
+        last_loop_idx = work_idx
         try:
-            tensor = decoder[idx].data
+            tensor = decoder[work_idx].data
         except:
             break
 

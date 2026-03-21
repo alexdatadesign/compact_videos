@@ -574,11 +574,18 @@ def load_motion_intervals(
                     source = (
                         data.get("src_Rule") or data.get("src_Source") or "unknown_src"
                     )
-                    key = (data.get("topic"), source)
+                    obj_id = data.get("ObjectId")
+                    key = (data.get("topic"), source, obj_id)
 
-                    state_str = str(
-                        data.get("data_State") or data.get("data_IsMotion") or ""
-                    ).lower()
+                    # Find the state in various possible fields
+                    state_val = None
+                    for field in ["data_State", "data_IsMotion", "data_IsInside"]:
+                        if field in data:
+                            state_val = data[field]
+                            break
+                    
+                    state_str = str(state_val).lower() if state_val is not None else ""
+                    
                     if state_str == "true":
                         if key not in active_motion:
                             active_motion[key] = ts
@@ -1243,8 +1250,15 @@ def process_video(
         log.info(f"Deleting original video {input_file} (--delete enabled)")
         try:
             os.remove(input_file)
-        except:
-            pass
+            # Also delete corresponding motion log if it exists in the log directory
+            if args.motion_logs:
+                v_base = os.path.splitext(os.path.basename(input_file))[0]
+                possible_log = os.path.join(args.motion_logs, f"{v_base}.jsonl")
+                if os.path.exists(possible_log):
+                    log.info(f"Deleting corresponding motion log {possible_log}")
+                    os.remove(possible_log)
+        except Exception as e:
+            log.warning(f"Failed to delete original files: {e}")
 
     return stats
 
